@@ -36,9 +36,18 @@ Parameters:
     Type: CommaDelimitedList
     Default: ""
     Description: Optional standing privileged group IDs for the tripwire alert (empty disables it)
+  RevokeActiveSessions:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Optional. "true" also ends sessions of the JIT permission set that were issued before the revoke,
+      by putting a deny-older-sessions inline policy on the permission set. Ends ALL older sessions of
+      that permission set, not just the removed user's.
 
 Conditions:
   EnableTripwire: !Not [!Equals [!Join ["", !Ref WatchedGroupIds], ""]]
+  EnableSessionRevoke: !Equals [!Ref RevokeActiveSessions, "true"]
 
 Resources:
   # --- Identity Center -------------------------------------------------------
@@ -129,6 +138,19 @@ Resources:
                 Effect: Allow
                 Action: sns:Publish
                 Resource: !Ref NotificationTopic
+              - !If
+                - EnableSessionRevoke
+                - Sid: EndOlderSessions
+                  Effect: Allow
+                  Action:
+                    - sso:PutInlinePolicyToPermissionSet
+                    - sso:ProvisionPermissionSet
+                    - sso:DescribePermissionSetProvisioningStatus
+                  Resource:
+                    - !Ref InstanceArn
+                    - !GetAtt JitPermissionSet.PermissionSetArn
+                    - !Sub "arn:${AWS::Partition}:sso:::account/*"
+                - !Ref AWS::NoValue
 
   RevokerStateMachine:
     Type: AWS::StepFunctions::StateMachine
@@ -140,10 +162,13 @@ Resources:
         JitGroupId: !GetAtt JitGroup.GroupId
         TopicArn: !Ref NotificationTopic
         TtlMinutes: !Ref TtlMinutes
+        RevokeSessions: !Ref RevokeActiveSessions
+        InstanceArn: !Ref InstanceArn
+        PermissionSetArn: !GetAtt JitPermissionSet.PermissionSetArn
       # Same definition as code/statemachine/jit-revoke.asl.json (YAML accepts JSON).
       Definition:
         {
-          "Comment": "JIT group membership: verify, notify, wait TTL, revoke, notify. Notification and lookup failures never block the revoke. Placeholders ${JitGroupId}, ${TopicArn}, ${TtlMinutes} are filled by Terraform templatefile() or CloudFormation DefinitionSubstitutions.",
+          "Comment": "JIT group membership: verify, notify, wait TTL, revoke, notify. Notification and lookup failures never block the revoke. Optional: end active sessions after the revoke (RevokeSessions = 'true'). Placeholders ${JitGroupId}, ${TopicArn}, ${TtlMinutes}, ${RevokeSessions}, ${InstanceArn}, ${PermissionSetArn} are filled by Terraform templatefile() or CloudFormation DefinitionSubstitutions.",
           "QueryLanguage": "JSONata",
           "StartAt": "CaptureEvent",
           "States": {
@@ -158,7 +183,10 @@ Resources:
                 "userName": "(unknown)",
                 "createdBy": "(unknown)",
                 "ttlSeconds": "{% $number('${TtlMinutes}') * 60 %}",
-                "expiresAt": "{% $fromMillis($toMillis($states.context.Execution.StartTime) + $number('${TtlMinutes}') * 60000) %}"
+                "expiresAt": "{% $fromMillis($toMillis($states.context.Execution.StartTime) + $number('${TtlMinutes}') * 60000) %}",
+                "sessionsRevokedBefore": "",
+                "provisioningChecks": 0,
+                "sessionError": "(none)"
               },
               "Next": "VerifyMembership"
             },
@@ -327,7 +355,172 @@ Resources:
                   "Next": "NotifyRevokeFailed"
                 }
               ],
-              "Next": "NotifyRevoked"
+              "Next": "CheckRevokeSessions",
+              "Assign": {
+                "sessionsCutoff": "{% $fromMillis($toMillis($now()) + 1000, '[Y0001]-[M01]-[D01]T[H01]:[m01]:[s01]Z') %}"
+              }
+            },
+            "CheckRevokeSessions": {
+              "Type": "Choice",
+              "Comment": "Optional hardening, set at deploy time: end sessions that were issued before the revoke.",
+              "Choices": [
+                {
+                  "Condition": "{% '${RevokeSessions}' = 'true' %}",
+                  "Next": "PutRevokePolicy"
+                }
+              ],
+              "Default": "NotifyRevoked"
+            },
+            "PutRevokePolicy": {
+              "Type": "Task",
+              "Comment": "Deny every credential of the JIT permission set issued before the cutoff. Overwrites the permission set's inline policy, so the policy always holds one statement with the latest cutoff. New sessions (issued after the cutoff) are not affected.",
+              "Resource": "arn:aws:states:::aws-sdk:ssoadmin:putInlinePolicyToPermissionSet",
+              "Arguments": {
+                "InstanceArn": "${InstanceArn}",
+                "PermissionSetArn": "${PermissionSetArn}",
+                "InlinePolicy": "{% $string({'Version': '2012-10-17', 'Statement': [{'Sid': 'JitRevokeOlderSessions', 'Effect': 'Deny', 'Action': '*', 'Resource': '*', 'Condition': {'DateLessThan': {'aws:TokenIssueTime': $sessionsCutoff}}}]}) %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 4,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "Assign": {
+                    "sessionError": "{% $states.errorOutput.Error %}"
+                  },
+                  "Next": "NotifySessionsNotRevoked"
+                }
+              ],
+              "Next": "ProvisionPermissionSet"
+            },
+            "ProvisionPermissionSet": {
+              "Type": "Task",
+              "Comment": "Push the updated permission set to every account it is assigned to.",
+              "Resource": "arn:aws:states:::aws-sdk:ssoadmin:provisionPermissionSet",
+              "Arguments": {
+                "InstanceArn": "${InstanceArn}",
+                "PermissionSetArn": "${PermissionSetArn}",
+                "TargetType": "ALL_PROVISIONED_ACCOUNTS"
+              },
+              "Assign": {
+                "provisioningRequestId": "{% $states.result.PermissionSetProvisioningStatus.RequestId %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 4,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "Assign": {
+                    "sessionError": "{% $states.errorOutput.Error %}"
+                  },
+                  "Next": "NotifySessionsNotRevoked"
+                }
+              ],
+              "Next": "WaitForProvisioning"
+            },
+            "WaitForProvisioning": {
+              "Type": "Wait",
+              "Seconds": 5,
+              "Next": "CheckProvisioning"
+            },
+            "CheckProvisioning": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:ssoadmin:describePermissionSetProvisioningStatus",
+              "Arguments": {
+                "InstanceArn": "${InstanceArn}",
+                "ProvisionPermissionSetRequestId": "{% $provisioningRequestId %}"
+              },
+              "Assign": {
+                "provisioningStatus": "{% $states.result.PermissionSetProvisioningStatus.Status %}",
+                "provisioningChecks": "{% $provisioningChecks + 1 %}",
+                "sessionError": "{% 'provisioning status ' & $states.result.PermissionSetProvisioningStatus.Status & ' after ' & ($provisioningChecks + 1) & ' checks' %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 3,
+                  "MaxAttempts": 4,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "Assign": {
+                    "sessionError": "{% $states.errorOutput.Error %}"
+                  },
+                  "Next": "NotifySessionsNotRevoked"
+                }
+              ],
+              "Next": "IsProvisioned"
+            },
+            "IsProvisioned": {
+              "Type": "Choice",
+              "Comment": "Poll every 5 s for up to 2 minutes.",
+              "Choices": [
+                {
+                  "Condition": "{% $provisioningStatus = 'SUCCEEDED' %}",
+                  "Assign": {
+                    "sessionsRevokedBefore": "{% $sessionsCutoff %}"
+                  },
+                  "Next": "NotifyRevoked"
+                },
+                {
+                  "Condition": "{% $provisioningStatus = 'IN_PROGRESS' and $provisioningChecks < 24 %}",
+                  "Next": "WaitForProvisioning"
+                }
+              ],
+              "Default": "NotifySessionsNotRevoked"
+            },
+            "NotifySessionsNotRevoked": {
+              "Type": "Task",
+              "Comment": "The membership IS removed, but sessions issued before the revoke may still work. Shout, then fail so the workflow-alert rule fires too.",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Arguments": {
+                "TopicArn": "${TopicArn}",
+                "Subject": "ACTION NEEDED: JIT sessions not ended",
+                "Message": "{% 'JIT access REVOKED, but active sessions were NOT ended (' & $sessionError & '): user ' & $userName & ' (' & $userId & ') is out of the JIT group, yet sessions issued before ' & $sessionsCutoff & ' may keep working until the permission set session duration ends. End them by hand (IAM role > Revoke active sessions). Execution: ' & $states.context.Execution.Id %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Next": "SessionRevokeFailed"
+            },
+            "SessionRevokeFailed": {
+              "Type": "Fail",
+              "Error": "SessionRevokeFailed",
+              "Cause": "The membership was removed, but ending active sessions failed. Sessions issued before the revoke may still work."
             },
             "NotifyRevoked": {
               "Type": "Task",
@@ -335,7 +528,7 @@ Resources:
               "Arguments": {
                 "TopicArn": "${TopicArn}",
                 "Subject": "JIT admin access revoked",
-                "Message": "{% 'JIT access REVOKED: user ' & $userName & ' (' & $userId & ') was removed from the JIT group at ' & $now() & '. Role sessions already issued stay valid until the permission set session duration ends.' %}"
+                "Message": "{% 'JIT access REVOKED: user ' & $userName & ' (' & $userId & ') was removed from the JIT group at ' & $now() & '.' & ($sessionsRevokedBefore ? ' Active sessions of the JIT permission set issued before ' & $sessionsRevokedBefore & ' were ended.' : ' Role sessions already issued stay valid until the permission set session duration ends.') %}"
               },
               "Retry": [
                 {

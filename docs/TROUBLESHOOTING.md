@@ -42,3 +42,7 @@ Companion to the article *Admin access that removes itself*.
 
 **Execution fails with `MembershipNotVisible`, but the user is in the group**
 - The Identity Store reports an IAM denial as `ResourceNotFoundException` ("Group membership not found for given pool and membershipId combination"). `DescribeGroupMembership` is checked against the identity store, membership, user **and** group ARNs. **Fix:** make sure the workflow role's policy includes all four. The user is still in the group, so remove them by hand.
+
+**"ACTION NEEDED: JIT sessions not ended" (revoke_active_sessions on)**
+- The user **is** out of the group, but sessions issued before the revoke may still work. The email shows the error. Common causes: the role is missing an `sso:` permission, or another provisioning of the same permission set was running. **Fix:** end the sessions by hand (IAM in the target account → Roles → `AWSReservedSSO_<permission set>_…` → **Revoke active sessions**), then check the role policy.
+

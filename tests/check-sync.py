@@ -52,7 +52,7 @@ elif json.loads(m.group(1)) != asl:
 if "%{" in asl_text:
     errors.append("ASL contains '%{', which Terraform templatefile() treats as a directive")
 placeholders = set(re.findall(r"\$\{(\w+)\}", asl_text))
-if placeholders != {"JitGroupId", "TopicArn", "TtlMinutes"}:
+if placeholders != {"JitGroupId", "TopicArn", "TtlMinutes", "RevokeSessions", "InstanceArn", "PermissionSetArn"}:
     errors.append(f"unexpected placeholders: {sorted(placeholders)}")
 
 if errors:

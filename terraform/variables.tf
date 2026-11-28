@@ -41,6 +41,12 @@ variable "ttl_minutes" {
   }
 }
 
+variable "revoke_active_sessions" {
+  description = "Optional. Also end sessions of the JIT permission set that were issued before the revoke (deny-older-sessions inline policy on the permission set). Ends ALL older sessions of that permission set, not just the removed user's"
+  type        = bool
+  default     = false
+}
+
 variable "watched_group_ids" {
   description = "Identity Store group IDs of standing privileged groups; any new membership triggers a tripwire alert. Empty list disables the tripwire"
   type        = list(string)

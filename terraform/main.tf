@@ -119,6 +119,24 @@ data "aws_iam_policy_document" "sfn" {
     actions   = ["sns:Publish"]
     resources = [aws_sns_topic.notifications.arn]
   }
+
+  # Optional: end sessions issued before the revoke.
+  dynamic "statement" {
+    for_each = var.revoke_active_sessions ? [1] : []
+    content {
+      sid = "EndOlderSessions"
+      actions = [
+        "sso:PutInlinePolicyToPermissionSet",
+        "sso:ProvisionPermissionSet",
+        "sso:DescribePermissionSetProvisioningStatus",
+      ]
+      resources = [
+        local.instance_arn,
+        aws_ssoadmin_permission_set.jit.arn,
+        "arn:aws:sso:::account/*",
+      ]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "sfn" {
@@ -133,9 +151,12 @@ resource "aws_sfn_state_machine" "revoker" {
   role_arn = aws_iam_role.sfn.arn
 
   definition = templatefile("${path.module}/../statemachine/jit-revoke.asl.json", {
-    JitGroupId = aws_identitystore_group.jit.group_id
-    TopicArn   = aws_sns_topic.notifications.arn
-    TtlMinutes = var.ttl_minutes
+    JitGroupId       = aws_identitystore_group.jit.group_id
+    TopicArn         = aws_sns_topic.notifications.arn
+    TtlMinutes       = var.ttl_minutes
+    RevokeSessions   = tostring(var.revoke_active_sessions)
+    InstanceArn      = local.instance_arn
+    PermissionSetArn = aws_ssoadmin_permission_set.jit.arn
   })
 
   depends_on = [aws_iam_role_policy.sfn]

@@ -4,3 +4,4 @@ notification_email = "<YOUR_EMAIL>"
 target_account_id  = "<TARGET_ACCOUNT_ID>"
 ttl_minutes        = 5                    # short for the demo; 60 for real use
 # watched_group_ids = ["<PRIVILEGED_GROUP_ID>"]
+# revoke_active_sessions = true   # also end sessions issued before the revoke

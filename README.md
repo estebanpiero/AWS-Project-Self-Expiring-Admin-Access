@@ -72,7 +72,7 @@ Use a short TTL such as 5 minutes for your first test.
 ### Option A: Terraform
 ```bash
 cd terraform
-cp terraform.tfvars.example terraform.tfvars   # set aws_region, notification_email, target_account_id, ttl_minutes
+cp terraform.tfvars.example terraform.tfvars   # set aws_region, notification_email, target_account_id, ttl_minutes (optional: revoke_active_sessions)
 terraform init
 terraform apply
 export JIT_GROUP_ID=$(terraform output -raw jit_group_id)
@@ -85,7 +85,8 @@ Expected: `Resources: 16 added` (18 with the tripwire). Terraform finds the Iden
 aws cloudformation deploy --stack-name jit-admin \
   --template-file cloudformation/jit-admin.yaml --capabilities CAPABILITY_NAMED_IAM \
   --parameter-overrides IdentityStoreId="$IDENTITY_STORE_ID" InstanceArn="$INSTANCE_ARN" \
-    TargetAccountId="$TARGET_ACCOUNT_ID" NotificationEmail=<YOUR_EMAIL> TtlMinutes=5
+    TargetAccountId="$TARGET_ACCOUNT_ID" NotificationEmail=<YOUR_EMAIL> TtlMinutes=5 \
+    RevokeActiveSessions=false   # true = also end active sessions at revoke time
 
 export JIT_GROUP_ID=$(aws cloudformation describe-stacks --stack-name jit-admin \
   --query "Stacks[0].Outputs[?OutputKey=='JitGroupId'].OutputValue" --output text)
@@ -109,7 +110,20 @@ aws identitystore create-group-membership --identity-store-id "$IDENTITY_STORE_I
 You should get a "JIT admin access granted" email, see one running execution paused at `WaitForExpiry`, and after the TTL get a "JIT admin access revoked" email.
 
 > [!IMPORTANT]
-> Removing someone from the group stops **new** sessions. Credentials already issued stay valid until the permission set's session duration ends. Your real worst-case exposure is **TTL + session duration**.
+> Removing someone from the group stops **new** sessions. Credentials already issued stay valid until the permission set's session duration ends (1 hour here). Your real worst-case exposure is **TTL + session duration**, unless you turn on the option below.
+
+### Optional: end active sessions at the same time
+Set `revoke_active_sessions = true` (Terraform) or `RevokeActiveSessions=true` (CloudFormation). After removing the membership, the workflow then:
+1. puts an inline policy on the JIT permission set that denies every credential issued before the revoke (`aws:TokenIssueTime`)
+2. provisions the permission set to its accounts and waits until that finishes (a few seconds)
+3. sends the "revoked" email, saying the sessions were ended
+
+If any of this fails, the membership is still removed, and you get an **"ACTION NEEDED: JIT sessions not ended"** email plus a workflow alert.
+
+Trade-offs:
+- It ends **all** older sessions of the JIT permission set, not just the removed user's. Anyone still in `JIT-Admins` simply opens the tile again to get a new session.
+- The workflow role gets `sso:PutInlinePolicyToPermissionSet`, `sso:ProvisionPermissionSet` and `sso:DescribePermissionSetProvisioningStatus`, limited to this permission set.
+- Don't manage the JIT permission set's inline policy anywhere else (Terraform here only attaches the managed policy), or one will overwrite the other.
 
 ### Forged-event test
 This checks that the workflow refuses to act on a fake event. Create a throwaway group `Not-JIT`, add the test user, and note the returned `MembershipId`. Then start the workflow with an event that *claims* to be about `JIT-Admins` but carries the `Not-JIT` membership:

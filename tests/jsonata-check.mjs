@@ -12,6 +12,9 @@ const asl = JSON.parse(
     .replaceAll("${JitGroupId}", JIT)
     .replaceAll("${TopicArn}", "arn:aws:sns:us-east-1:111122223333:jit-admin-notifications")
     .replaceAll("${TtlMinutes}", "5")
+    .replaceAll("${RevokeSessions}", process.env.REVOKE_SESSIONS ?? "true")
+    .replaceAll("${InstanceArn}", "arn:aws:sso:::instance/ssoins-1234567890abcdef")
+    .replaceAll("${PermissionSetArn}", "arn:aws:sso:::permissionSet/ssoins-1234567890abcdef/ps-1234567890abcdef")
 );
 
 const event = {
@@ -97,6 +100,42 @@ const revCatch = S.RevokeMembership.Catch.find((c) => c.ErrorEquals.includes("St
 await assignAll(revCatch.Assign, { errorOutput: { Error: "Identitystore.AccessDeniedException", Cause: "..." } });
 assert.equal(vars.revokeError, "Identitystore.AccessDeniedException");
 console.log("ok  RevokeMembership catch");
+
+// Optional session revoke
+assert.equal(S.RevokeMembership.Next, "CheckRevokeSessions");
+await assignAll(S.RevokeMembership.Assign);
+assert.match(vars.sessionsCutoff, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+assert.equal(await ev(S.CheckRevokeSessions.Choices[0].Condition), (process.env.REVOKE_SESSIONS ?? "true") === "true");
+const pol = JSON.parse(await ev(S.PutRevokePolicy.Arguments.InlinePolicy));
+assert.equal(pol.Statement[0].Effect, "Deny");
+assert.equal(pol.Statement[0].Condition.DateLessThan["aws:TokenIssueTime"], vars.sessionsCutoff);
+console.log("ok  PutRevokePolicy:", JSON.stringify(pol));
+await assignAll(S.ProvisionPermissionSet.Assign, { result: { PermissionSetProvisioningStatus: { RequestId: "req-1", Status: "IN_PROGRESS" } } });
+assert.equal(vars.provisioningRequestId, "req-1");
+await assignAll(S.CheckProvisioning.Assign, { result: { PermissionSetProvisioningStatus: { Status: "IN_PROGRESS" } } });
+const [done, again] = S.IsProvisioned.Choices;
+assert.equal(await ev(done.Condition), false);
+assert.equal(await ev(again.Condition), true);
+vars.provisioningChecks = 24;
+assert.equal(await ev(again.Condition), false, "polling must stop after 24 checks");
+assert.equal(S.IsProvisioned.Default, "NotifySessionsNotRevoked");
+vars.provisioningStatus = "SUCCEEDED";
+assert.equal(await ev(done.Condition), true);
+for (const st of ["PutRevokePolicy", "ProvisionPermissionSet", "CheckProvisioning"]) {
+  assert.equal(S[st].Catch[0].Next, "NotifySessionsNotRevoked");
+}
+await assignAll(S.PutRevokePolicy.Catch[0].Assign, { errorOutput: { Error: "SSOAdmin.AccessDeniedException" } });
+console.log("ok  provisioning poll, 24-check limit, failure paths");
+const notRevoked = await ev(S.NotifySessionsNotRevoked.Arguments.Message);
+assert.ok(!notRevoked.includes("undefined"));
+console.log(`ok  NotifySessionsNotRevoked: ${notRevoked}`);
+const before = await ev(S.NotifyRevoked.Arguments.Message);
+assert.ok(before.includes("stay valid"));
+await assignAll(done.Assign);
+const after = await ev(S.NotifyRevoked.Arguments.Message);
+assert.ok(after.includes("were ended"));
+console.log(`ok  NotifyRevoked (sessions ended): ${after}`);
+vars.sessionsRevokedBefore = "";
 
 for (const s of ["NotifyGranted", "NotifyRevoked", "NotifyAlreadyRemoved", "NotifyRevokeFailed"]) {
   const msg = await ev(S[s].Arguments.Message);
