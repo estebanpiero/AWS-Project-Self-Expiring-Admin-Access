@@ -26,7 +26,7 @@ flowchart LR
   N1 & N2 --> SNS
 ```
 
-- The workflow **doesn't trust its input**. It re-reads the membership from the Identity Store and refuses to act on anything that isn't in `JIT-Admins`.
+- The workflow **doesn't trust its input**. It re-reads the membership from the Identity Store and refuses to act on anything that isn't in `JIT-Admins`. If it can't read the membership at all, it fails and alerts you instead of assuming it's gone.
 - **The removal always runs.** A failed name lookup or email can't block it. A failed removal sends an "ACTION NEEDED" email.
 - **A second rule watches the workflow.** Any execution that fails, times out or is stopped sends an alert, because the user may still have access.
 - **Optional tripwire:** a third rule emails you when anyone joins a standing admin group you list.
@@ -130,7 +130,7 @@ aws stepfunctions start-execution --state-machine-arn "$SM_ARN" --input file:///
 ```
 Expected: the execution fails with `NotAJitMembership` at `IsJitMembership`, `Not-JIT` is left untouched, and you get one "JIT WORKFLOW FAILED" alert.
 
-Variation: use a made-up membership ID. The execution should fail via `RemovedBeforeVerify`, with no "already removed" email.
+Variation: use a made-up membership ID. After about 75 seconds of retries, the execution should fail with `MembershipNotVisible`, with no "already removed" email and one "JIT WORKFLOW FAILED" alert.
 
 Something not working? See [`docs/TROUBLESHOOTING.md`](docs/TROUBLESHOOTING.md).
 
@@ -167,4 +167,5 @@ Last run (2026-11-28): all passed with Terraform 1.17.2, AWS provider 6.74.0, cf
 - Works with the Identity Center directory only. With Okta or Entra ID, use their time-bound group membership instead.
 - Grants are announced and expired, not approved. Whoever can add group members still decides who gets in.
 - If an event is never delivered, no timer starts. A scheduled check of `JIT-Admins` would close that gap.
-- The workflow's role can remove *any* Identity Store group membership, because IAM can't limit it to one group. The in-workflow group check and a trust policy pinned to this state machine are the guardrails. Restrict who can start and stop the workflow.
+- The workflow's role can **read** any group membership (it needs to, to reject fake events), but it can only **delete** memberships of `JIT-Admins`. Its trust policy is pinned to this state machine. Still restrict who can start and stop the workflow.
+- The Identity Store reports a permission denial as `ResourceNotFoundException`, and checks the store, membership, user **and** group ARNs on membership calls. If you change the role's policy and executions start failing with `MembershipNotVisible`, check the policy first.

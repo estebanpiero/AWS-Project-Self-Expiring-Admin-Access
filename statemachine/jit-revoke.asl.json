@@ -20,7 +20,7 @@
     },
     "VerifyMembership": {
       "Type": "Task",
-      "Comment": "Defense in depth: re-read the membership from the Identity Store instead of trusting the execution input. Any error other than not-found fails the execution (fail closed) and the workflow-alert rule emails you.",
+      "Comment": "Defense in depth: re-read the membership from the Identity Store instead of trusting the execution input. Not-found is retried for ~75 s, because the event can arrive before the membership is readable. If it is still not found, fail (fail closed): the membership may have been removed within seconds, or this role cannot read it, because the Identity Store reports a permission denial as ResourceNotFoundException. The workflow-alert rule emails you either way.",
       "Resource": "arn:aws:states:::aws-sdk:identitystore:describeGroupMembership",
       "Arguments": {
         "IdentityStoreId": "{% $identityStoreId %}",
@@ -38,6 +38,14 @@
           "IntervalSeconds": 2,
           "MaxAttempts": 3,
           "BackoffRate": 2
+        },
+        {
+          "ErrorEquals": [
+            "Identitystore.ResourceNotFoundException"
+          ],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 4,
+          "BackoffRate": 2
         }
       ],
       "Catch": [
@@ -45,21 +53,15 @@
           "ErrorEquals": [
             "Identitystore.ResourceNotFoundException"
           ],
-          "Next": "RemovedBeforeVerify"
+          "Next": "MembershipNotVisible"
         }
       ],
       "Next": "IsJitMembership"
     },
-    "RemovedBeforeVerify": {
-      "Type": "Choice",
-      "Comment": "The membership was gone before we could verify it. Only email about it if the input claims the JIT group; anything else is treated as forged input.",
-      "Choices": [
-        {
-          "Condition": "{% $groupId = '${JitGroupId}' %}",
-          "Next": "NotifyAlreadyRemoved"
-        }
-      ],
-      "Default": "NotAJitMembership"
+    "MembershipNotVisible": {
+      "Type": "Fail",
+      "Error": "MembershipNotVisible",
+      "Cause": "DescribeGroupMembership kept returning not found. Either the membership was removed within seconds of being created, or the workflow role cannot read it (the Identity Store reports a permission denial as not found). Check the JIT group by hand."
     },
     "IsJitMembership": {
       "Type": "Choice",

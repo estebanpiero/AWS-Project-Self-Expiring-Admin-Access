@@ -71,13 +71,12 @@ assert.equal(await ev(jitCond, { input: { GroupId: "other", MemberId: { UserId: 
 assert.equal(await ev(jitCond, { input: { GroupId: JIT, MemberId: { UserId: "someone-else" } } }), false);
 console.log("ok  IsJitMembership");
 
-// RemovedBeforeVerify (uses the event's group ID)
-const rbv = S.RemovedBeforeVerify.Choices[0].Condition;
-assert.equal(await ev(rbv), true);
-const g = vars.groupId; vars.groupId = "other";
-assert.equal(await ev(rbv), false);
-vars.groupId = g;
-console.log("ok  RemovedBeforeVerify");
+// Not found at verify fails closed (no "already removed" success path)
+const nf = S.VerifyMembership.Catch.find((c) => c.ErrorEquals.includes("Identitystore.ResourceNotFoundException"));
+assert.equal(nf.Next, "MembershipNotVisible");
+assert.equal(S.MembershipNotVisible.Type, "Fail");
+assert.ok(S.VerifyMembership.Retry.some((r) => r.ErrorEquals.includes("Identitystore.ResourceNotFoundException")));
+console.log("ok  VerifyMembership not-found is retried, then fails closed");
 
 // DescribeUser success and Catch fallback
 await assignAll(S.DescribeUser.Assign, { result: { UserName: "alice" } });

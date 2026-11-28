@@ -83,15 +83,28 @@ resource "aws_iam_role" "sfn" {
 }
 
 data "aws_iam_policy_document" "sfn" {
+  # The Identity Store authorizes membership calls against the store, the membership,
+  # the user AND the group, and reports a denial as ResourceNotFoundException.
   statement {
-    sid = "ReadAndRevokeMembership"
-    actions = [
-      "identitystore:DescribeGroupMembership",
-      "identitystore:DeleteGroupMembership",
-    ]
+    sid     = "ReadAnyMembership"
+    actions = ["identitystore:DescribeGroupMembership"]
     resources = [
       local.identity_store_arn,
       "arn:aws:identitystore:::membership/*",
+      "arn:aws:identitystore:::user/*",
+      "arn:aws:identitystore:::group/*",
+    ]
+  }
+
+  # Deletes are limited to memberships of the JIT group.
+  statement {
+    sid     = "RevokeJitMembershipOnly"
+    actions = ["identitystore:DeleteGroupMembership"]
+    resources = [
+      local.identity_store_arn,
+      "arn:aws:identitystore:::membership/*",
+      "arn:aws:identitystore:::user/*",
+      "arn:aws:identitystore:::group/${aws_identitystore_group.jit.group_id}",
     ]
   }
 

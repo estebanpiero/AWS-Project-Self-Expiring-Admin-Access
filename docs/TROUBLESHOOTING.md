@@ -40,3 +40,5 @@ Companion to the article *Admin access that removes itself*.
 - **Cause:** EventBridge delivered the event twice (at-least-once delivery is possible).
 - **Fix:** nothing needed. The second execution ends in "already removed".
 
+**Execution fails with `MembershipNotVisible`, but the user is in the group**
+- The Identity Store reports an IAM denial as `ResourceNotFoundException` ("Group membership not found for given pool and membershipId combination"). `DescribeGroupMembership` is checked against the identity store, membership, user **and** group ARNs. **Fix:** make sure the workflow role's policy includes all four. The user is still in the group, so remove them by hand.
