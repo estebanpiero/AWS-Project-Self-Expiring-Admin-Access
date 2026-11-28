@@ -1,0 +1,508 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Self-expiring admin access: JIT IAM Identity Center group whose memberships are
+  removed automatically after a TTL, driven by Identity Store EventBridge events.
+  Deploy in the account and Region where IAM Identity Center is enabled.
+
+Parameters:
+  IdentityStoreId:
+    Type: String
+    AllowedPattern: "^d-[0-9a-f]{10}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    Description: Identity Store ID (aws sso-admin list-instances -> IdentityStoreId)
+  InstanceArn:
+    Type: String
+    Description: IAM Identity Center instance ARN (aws sso-admin list-instances -> InstanceArn)
+  TargetAccountId:
+    Type: String
+    AllowedPattern: "^[0-9]{12}$"
+    Description: AWS account the JIT group gets access to (prefer a member account)
+  NotificationEmail:
+    Type: String
+    Description: Email subscribed to grant/revoke notifications (confirm the subscription)
+  TtlMinutes:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    MaxValue: 720
+    Description: Minutes before a JIT membership is removed automatically
+  JitGroupName:
+    Type: String
+    Default: JIT-Admins
+  PermissionSetPolicyArn:
+    Type: String
+    Default: arn:aws:iam::aws:policy/ReadOnlyAccess
+    Description: AWS managed policy for the JIT permission set (ReadOnlyAccess for the lab)
+  WatchedGroupIds:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Optional standing privileged group IDs for the tripwire alert (empty disables it)
+
+Conditions:
+  EnableTripwire: !Not [!Equals [!Join ["", !Ref WatchedGroupIds], ""]]
+
+Resources:
+  # --- Identity Center -------------------------------------------------------
+  JitGroup:
+    Type: AWS::IdentityStore::Group
+    Properties:
+      IdentityStoreId: !Ref IdentityStoreId
+      DisplayName: !Ref JitGroupName
+      Description: !Sub "Time-boxed access. Members are removed automatically after ${TtlMinutes} minutes."
+
+  JitPermissionSet:
+    Type: AWS::SSO::PermissionSet
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      Name: JIT-ReadOnly
+      Description: Permission set granted through the JIT group
+      SessionDuration: PT1H
+      ManagedPolicies:
+        - !Ref PermissionSetPolicyArn
+
+  JitAssignment:
+    Type: AWS::SSO::Assignment
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      PermissionSetArn: !GetAtt JitPermissionSet.PermissionSetArn
+      PrincipalId: !GetAtt JitGroup.GroupId
+      PrincipalType: GROUP
+      TargetId: !Ref TargetAccountId
+      TargetType: AWS_ACCOUNT
+
+  # --- Notifications ---------------------------------------------------------
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: jit-admin-notifications
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref NotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+
+  # --- Step Functions --------------------------------------------------------
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: jit-admin-sfn-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: states.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:stateMachine:jit-admin-revoker" }
+      Policies:
+        - PolicyName: jit-admin-sfn-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadAndRevokeMembership
+                Effect: Allow
+                Action:
+                  - identitystore:DescribeGroupMembership
+                  - identitystore:DeleteGroupMembership
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:identitystore::${AWS::AccountId}:identitystore/${IdentityStoreId}"
+                  - !Sub "arn:${AWS::Partition}:identitystore:::membership/*"
+              - Sid: ReadUserName
+                Effect: Allow
+                Action: identitystore:DescribeUser
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:identitystore::${AWS::AccountId}:identitystore/${IdentityStoreId}"
+                  - !Sub "arn:${AWS::Partition}:identitystore:::user/*"
+              - Sid: Notify
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref NotificationTopic
+
+  RevokerStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: jit-admin-revoker
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt StateMachineRole.Arn
+      DefinitionSubstitutions:
+        JitGroupId: !GetAtt JitGroup.GroupId
+        TopicArn: !Ref NotificationTopic
+        TtlMinutes: !Ref TtlMinutes
+      # Same definition as code/statemachine/jit-revoke.asl.json (YAML accepts JSON).
+      Definition:
+        {
+          "Comment": "JIT group membership: verify, notify, wait TTL, revoke, notify. Notification and lookup failures never block the revoke. Placeholders ${JitGroupId}, ${TopicArn}, ${TtlMinutes} are filled by Terraform templatefile() or CloudFormation DefinitionSubstitutions.",
+          "QueryLanguage": "JSONata",
+          "StartAt": "CaptureEvent",
+          "States": {
+            "CaptureEvent": {
+              "Type": "Pass",
+              "Comment": "Pull the IDs out of the Identity Store 'GroupMembership Created' event and compute the expiry time.",
+              "Assign": {
+                "identityStoreId": "{% $states.input.detail.`identity-store`.id %}",
+                "groupId": "{% $states.input.detail.group.id %}",
+                "userId": "{% $states.input.detail.member.user.id %}",
+                "membershipId": "{% $states.input.detail.membership.id %}",
+                "userName": "(unknown)",
+                "createdBy": "(unknown)",
+                "ttlSeconds": "{% $number('${TtlMinutes}') * 60 %}",
+                "expiresAt": "{% $fromMillis($toMillis($states.context.Execution.StartTime) + $number('${TtlMinutes}') * 60000) %}"
+              },
+              "Next": "VerifyMembership"
+            },
+            "VerifyMembership": {
+              "Type": "Task",
+              "Comment": "Defense in depth: re-read the membership from the Identity Store instead of trusting the execution input. Any error other than not-found fails the execution (fail closed) and the workflow-alert rule emails you.",
+              "Resource": "arn:aws:states:::aws-sdk:identitystore:describeGroupMembership",
+              "Arguments": {
+                "IdentityStoreId": "{% $identityStoreId %}",
+                "MembershipId": "{% $membershipId %}"
+              },
+              "Assign": {
+                "createdBy": "{% $exists($states.result.CreatedBy) ? $states.result.CreatedBy : '(not returned)' %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Identitystore.ThrottlingException",
+                    "Identitystore.InternalServerException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "Identitystore.ResourceNotFoundException"
+                  ],
+                  "Next": "RemovedBeforeVerify"
+                }
+              ],
+              "Next": "IsJitMembership"
+            },
+            "RemovedBeforeVerify": {
+              "Type": "Choice",
+              "Comment": "The membership was gone before we could verify it. Only email about it if the input claims the JIT group; anything else is treated as forged input.",
+              "Choices": [
+                {
+                  "Condition": "{% $groupId = '${JitGroupId}' %}",
+                  "Next": "NotifyAlreadyRemoved"
+                }
+              ],
+              "Default": "NotAJitMembership"
+            },
+            "IsJitMembership": {
+              "Type": "Choice",
+              "Comment": "Input is the DescribeGroupMembership result, not the event.",
+              "Choices": [
+                {
+                  "Condition": "{% $states.input.GroupId = '${JitGroupId}' and $states.input.MemberId.UserId = $userId %}",
+                  "Next": "DescribeUser"
+                }
+              ],
+              "Default": "NotAJitMembership"
+            },
+            "NotAJitMembership": {
+              "Type": "Fail",
+              "Error": "NotAJitMembership",
+              "Cause": "The membership in the execution input does not belong to the JIT group. Refusing to act."
+            },
+            "DescribeUser": {
+              "Type": "Task",
+              "Comment": "Events carry IDs only; look up a human-readable user name. Cosmetic: a failure here must not stop the revoke.",
+              "Resource": "arn:aws:states:::aws-sdk:identitystore:describeUser",
+              "Arguments": {
+                "IdentityStoreId": "{% $identityStoreId %}",
+                "UserId": "{% $userId %}"
+              },
+              "Assign": {
+                "userName": "{% $states.result.UserName %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Identitystore.ThrottlingException",
+                    "Identitystore.InternalServerException"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "Assign": {
+                    "userName": "(name lookup failed)"
+                  },
+                  "Next": "NotifyGranted"
+                }
+              ],
+              "Next": "NotifyGranted"
+            },
+            "NotifyGranted": {
+              "Type": "Task",
+              "Comment": "Best effort: if SNS fails, still go on to the timer and the revoke.",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Arguments": {
+                "TopicArn": "${TopicArn}",
+                "Subject": "JIT admin access granted",
+                "Message": "{% 'JIT access GRANTED: user ' & $userName & ' (' & $userId & ') was added to the JIT group by ' & $createdBy & '. Automatic removal at ' & $expiresAt & '. Membership ID: ' & $membershipId & '. Execution: ' & $states.context.Execution.Id %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "Next": "WaitForExpiry"
+                }
+              ],
+              "Next": "WaitForExpiry"
+            },
+            "WaitForExpiry": {
+              "Type": "Wait",
+              "Seconds": "{% $ttlSeconds %}",
+              "Next": "RevokeMembership"
+            },
+            "RevokeMembership": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::aws-sdk:identitystore:deleteGroupMembership",
+              "Arguments": {
+                "IdentityStoreId": "{% $identityStoreId %}",
+                "MembershipId": "{% $membershipId %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "Identitystore.ThrottlingException",
+                    "Identitystore.InternalServerException"
+                  ],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 5,
+                  "BackoffRate": 2
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": [
+                    "Identitystore.ResourceNotFoundException"
+                  ],
+                  "Next": "NotifyAlreadyRemoved"
+                },
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "Assign": {
+                    "revokeError": "{% $states.errorOutput.Error %}"
+                  },
+                  "Next": "NotifyRevokeFailed"
+                }
+              ],
+              "Next": "NotifyRevoked"
+            },
+            "NotifyRevoked": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Arguments": {
+                "TopicArn": "${TopicArn}",
+                "Subject": "JIT admin access revoked",
+                "Message": "{% 'JIT access REVOKED: user ' & $userName & ' (' & $userId & ') was removed from the JIT group at ' & $now() & '. Role sessions already issued stay valid until the permission set session duration ends.' %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "End": true
+            },
+            "NotifyAlreadyRemoved": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Arguments": {
+                "TopicArn": "${TopicArn}",
+                "Subject": "JIT membership already removed",
+                "Message": "{% 'JIT membership ' & $membershipId & ' for user ID ' & $userId & ' no longer exists (removed manually or by a duplicate execution). Nothing to revoke.' %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "End": true
+            },
+            "NotifyRevokeFailed": {
+              "Type": "Task",
+              "Comment": "The user may STILL have access. Shout, then fail the execution so the workflow-alert rule fires too.",
+              "Resource": "arn:aws:states:::sns:publish",
+              "Arguments": {
+                "TopicArn": "${TopicArn}",
+                "Subject": "ACTION NEEDED: JIT revoke failed",
+                "Message": "{% 'JIT REVOKE FAILED (' & $revokeError & '): user ' & $userName & ' (' & $userId & ') may STILL be in the JIT group. Remove membership ' & $membershipId & ' by hand now. Execution: ' & $states.context.Execution.Id %}"
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": [
+                    "States.ALL"
+                  ],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2
+                }
+              ],
+              "Next": "RevokeFailed"
+            },
+            "RevokeFailed": {
+              "Type": "Fail",
+              "Error": "RevokeFailed",
+              "Cause": "DeleteGroupMembership failed after retries. The membership may still exist."
+            }
+          }
+        }
+
+  # --- EventBridge: JIT trigger ---------------------------------------------
+  JitMembershipRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: jit-admin-membership-created
+      Description: Identity Store GroupMembership Created for the JIT group
+      EventPattern:
+        source: ["aws.identitystore"]
+        detail-type: ["GroupMembership Created"]
+        detail:
+          group:
+            id: [!GetAtt JitGroup.GroupId]
+      Targets:
+        - Id: revoker
+          Arn: !Ref RevokerStateMachine
+          RoleArn: !GetAtt EventsRole.Arn
+
+  EventsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: jit-admin-events-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref "AWS::AccountId" }
+              ArnLike: { "aws:SourceArn": !Sub "arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/jit-admin-membership-created" }
+      Policies:
+        - PolicyName: jit-admin-events-policy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: StartRevoker
+                Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref RevokerStateMachine
+
+  # --- Workflow alert --------------------------------------------------------
+  # A FAILED, TIMED_OUT or ABORTED execution means nobody removes the membership.
+  WorkflowAlertRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: jit-admin-workflow-alert
+      Description: Alert when a JIT revoker execution does not finish successfully
+      EventPattern:
+        source: ["aws.states"]
+        detail-type: ["Step Functions Execution Status Change"]
+        detail:
+          status: ["FAILED", "TIMED_OUT", "ABORTED"]
+          stateMachineArn: [!Ref RevokerStateMachine]
+      Targets:
+        - Id: workflow-alert-sns
+          Arn: !Ref NotificationTopic
+          InputTransformer:
+            InputPathsMap:
+              status: $.detail.status
+              execution: $.detail.executionArn
+              error: $.detail.error
+              time: $.time
+            InputTemplate: '"JIT WORKFLOW <status> (error: <error>) at <time>: <execution>. If this execution was handling a real grant, the user may STILL be in the JIT group. Check the group and remove them by hand. (A FAILED run with error NotAJitMembership is the forged-input check working.)"'
+
+  # --- Topic policy: EventBridge rules may publish ---------------------------
+  TopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref NotificationTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowJitEventBridgeRules
+            Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: sns:Publish
+            Resource: !Ref NotificationTopic
+            Condition:
+              ArnEquals:
+                "aws:SourceArn": !If
+                  - EnableTripwire
+                  - [!GetAtt WorkflowAlertRule.Arn, !GetAtt TripwireRule.Arn]
+                  - [!GetAtt WorkflowAlertRule.Arn]
+
+  # --- Optional tripwire -----------------------------------------------------
+  TripwireRule:
+    Type: AWS::Events::Rule
+    Condition: EnableTripwire
+    Properties:
+      Name: jit-admin-tripwire
+      Description: Alert on new memberships in standing privileged groups
+      EventPattern:
+        source: ["aws.identitystore"]
+        detail-type: ["GroupMembership Created"]
+        detail:
+          group:
+            id: !Ref WatchedGroupIds
+      Targets:
+        - Id: tripwire-sns
+          Arn: !Ref NotificationTopic
+          InputTransformer:
+            InputPathsMap:
+              group: $.detail.group.id
+              user: $.detail.member.user.id
+              time: $.time
+            InputTemplate: '"TRIPWIRE: user ID <user> was added to watched privileged group <group> at <time>. This did not go through the JIT group."'
+
+Outputs:
+  JitGroupId:
+    Description: Identity Store group ID of the JIT group
+    Value: !GetAtt JitGroup.GroupId
+  StateMachineArn:
+    Description: Revoker state machine ARN
+    Value: !Ref RevokerStateMachine
+  SnsTopicArn:
+    Description: Notification topic ARN
+    Value: !Ref NotificationTopic
+  AddMemberCommand:
+    Description: CLI command to add a user to the JIT group (replace <USER_ID>)
+    Value: !Sub "aws identitystore create-group-membership --identity-store-id ${IdentityStoreId} --group-id ${JitGroup.GroupId} --member-id UserId=<USER_ID> --region ${AWS::Region}"

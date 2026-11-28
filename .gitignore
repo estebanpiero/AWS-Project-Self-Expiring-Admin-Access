@@ -1,0 +1,13 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+terraform.tfvars
+crash.log
+# Local
+.DS_Store
+# Node (tests)
+node_modules/
+tests/package.json
+tests/package-lock.json

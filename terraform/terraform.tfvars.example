@@ -1,0 +1,6 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+aws_region         = "<REGION>"          # Identity Center home Region
+notification_email = "<YOUR_EMAIL>"
+target_account_id  = "<TARGET_ACCOUNT_ID>"
+ttl_minutes        = 5                    # short for the demo; 60 for real use
+# watched_group_ids = ["<PRIVILEGED_GROUP_ID>"]
